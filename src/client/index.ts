@@ -10,7 +10,24 @@ import { installSidebarBridge, uninstallSidebarBridge } from './sidebarBridge.js
 import { migrateLegacyStorage } from './storageMigration.js'
 import { TYPERT_REMOTE } from '../typert.remote-client.js'
 import { NS, zh, en } from './locales.js'
+import { Icons } from './icons.js'
 import React, { useEffect, useRef } from 'react'
+
+/** The glyph the right Sidebar's guide draws beside the IDE entry.
+ *  The guide's `icon` field is a render function (`props -> ReactNode`) that the
+ *  chrome calls inside its own 26x26 `.entryIcon` box. The shared mark from
+ *  `Icons` carries no width/height — every other caller sizes it through CSS —
+ *  so inside that box it would stretch to the full 26px and read oversized.
+ *  The node is cloned with an explicit 14px box (the size chosen for this seat)
+ *  instead of returning the shared node, which would mutate every other usage.
+ *  Declared as a function rather than reusing `Icons.vscodeLogo` directly
+ *  because that map holds a rendered node, while this seat wants a callable. */
+function IdeGuideIcon(): React.ReactNode {
+  return React.cloneElement(Icons.vscodeLogo as React.ReactElement, {
+    width: 14,
+    height: 14,
+  })
+}
 
 /** Auto-fullscreen the DSH right-sidebar panel that hosts this tab's body.
  *  Mirrors dsh-code-server-app's requestFullscreenPanel: find the enclosing
@@ -316,6 +333,7 @@ export async function apply(ctx: IdeClientContext) {
         title: () => t('view.ide'),
         guide: [{
           order: 20,
+          icon: IdeGuideIcon,
           title: () => t('view.ide'),
           description: () => t('view.ideGuide'),
         }],
