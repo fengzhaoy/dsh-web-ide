@@ -14,22 +14,56 @@ export type RemoteResult<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } }
 
+/** A file or directory coordinate on the local filesystem or an execution host.
+ *  DSH 0.4 (`v0.4.0-alpha.2`) changed all six workspaceFiles RPCs from
+ *  `(sessionId, path: string, …)` to `(sessionId, location: WorkspaceLocation, …)`,
+ *  enforcing an absolute `location.path` and an optional `hostId` (omitted for
+ *  the local filesystem). The gateway validates this object with a STRICT zod
+ *  codec — passing a bare string fails with:
+ *    typert gateway: workspaceFiles/list: wire field "location" failed boundary validation */
+export interface WorkspaceLocation {
+  readonly hostId?: string
+  readonly path: string
+}
+
+/** Build a WorkspaceLocation from a path and optional execution-host id. */
+export function workspaceLocation(path: string, hostId?: string): WorkspaceLocation {
+  return hostId === undefined ? { path } : { hostId, path }
+}
+
 /** The workspace-files Remote face bound under `ctx.remote.workspaceFiles`.
  *
  *  DSH 0.1.7 renamed the binary reader `readAll` → `readBytes` and changed
- *  its result `data` from a base64 string to a native `Uint8Array`; the
- *  `changes` stream now takes an explicit `path` (a workspace-relative path,
- *  empty for the workspace root) instead of subscribing to the whole session. */
+ *  its result `data` from a base64 string to a native `Uint8Array`.
+ *  DSH 0.4 moved every method to `(sessionId, location: WorkspaceLocation, …)`
+ *  with absolute paths, and `changes` now returns a `RemoteStreamHandle` that
+ *  the official callers wrap in `ctx.remote.$stream(...)` for reconnect
+ *  supervision; this plugin does the same in IdeView. */
 export interface WorkspaceByteReadOptions {
   readonly range?: { readonly offset?: number; readonly length?: number }
   readonly baseFile?: string
 }
 export interface WorkspaceFilesRemote {
-  stat(sessionId: SessionId, path: string, signal?: AbortSignal): Promise<RemoteResult<WorkspaceFileStat>>
-  read(sessionId: SessionId, path: string, range: { offset?: number; limit?: number }, signal?: AbortSignal): Promise<RemoteResult<WorkspaceFileText>>
-  readBytes(sessionId: SessionId, path: string, options: WorkspaceByteReadOptions, signal?: AbortSignal): Promise<RemoteResult<WorkspaceFileBytes>>
-  list(sessionId: SessionId, path: string, signal?: AbortSignal): Promise<RemoteResult<WorkspaceDirectoryListing>>
-  changes(sessionId: SessionId, path: string, signal?: AbortSignal): AsyncIterable<WorkspaceFileWatchFrame>
+  stat(sessionId: SessionId, location: WorkspaceLocation, signal?: AbortSignal): Promise<RemoteResult<WorkspaceFileStat>>
+  read(sessionId: SessionId, location: WorkspaceLocation, range: { offset?: number; limit?: number }, signal?: AbortSignal): Promise<RemoteResult<WorkspaceFileText>>
+  readBytes(sessionId: SessionId, location: WorkspaceLocation, options: WorkspaceByteReadOptions, signal?: AbortSignal): Promise<RemoteResult<WorkspaceFileBytes>>
+  list(sessionId: SessionId, location: WorkspaceLocation, signal?: AbortSignal): Promise<RemoteResult<WorkspaceDirectoryListing>>
+  /** Returns a RemoteStreamHandle on DSH 0.4+ (async-iterable); OLDER DSH versions
+   *  returned a plain AsyncIterable. Both are consumed by IdeView through
+   *  ctx.remote.$stream when available. */
+  changes(sessionId: SessionId, location: WorkspaceLocation, signal?: AbortSignal): AsyncIterable<WorkspaceFileWatchFrame>
+}
+
+/** The slice of the Client Remote service the IDE needs for stream supervision. */
+export interface WorkspaceRemoteService {
+  $stream?: <Item>(options: {
+    name: string
+    open: (signal: AbortSignal) => AsyncIterable<Item>
+    ended: (accepted: boolean) => Error
+    carrierFailed?: (error: unknown) => void
+  }) => AsyncIterable<{ readonly generation: number; readonly value: Item; readonly signal: AbortSignal; accept(): void }> & {
+    dispose?: () => Promise<void> | void
+  }
 }
 
 export interface WorkspaceFileStat {
@@ -505,8 +539,16 @@ export interface IdeViewInjected {
   sessionId: SessionId
   /** Current Session workspace root absolute path, when known. */
   cwd: string | undefined
+  /** Non-local execution host id selected for this Session (DSH 0.4+
+   *  `workingDirectoryHost` projection); undefined = local filesystem. Passed
+   *  as WorkspaceLocation.hostId so workspaceFiles RPCs target the right host. */
+  execHostId?: string
   /** Workspace-files Remote face, already bound to the session. */
   workspaceFiles: WorkspaceFilesRemote
+  /** The Remote service itself, used to wrap the workspaceFiles.changes
+   *  RemoteStreamHandle in the official `$stream` reconnect supervisor on
+   *  DSH 0.4+. Optional so older hosts / standalone tests keep working. */
+  remote?: WorkspaceRemoteService
   /** Workspace-files-write Remote face (bounded writes). Built by this
    *  package's own client bundle as a thin adapter over the ideTools
    *  namespace's writeFile (see ./index.ts) — the standalone package that used
@@ -546,6 +588,14 @@ export interface IdeClientContext {
         current: string | undefined
       }
     }
+    /** DSH 0.4+: the held Session binding (undefined when not retained). Used
+     *  to read the workingDirectoryHost projection for remote exec-host
+     *  WorkspaceLocation.hostId. */
+    binding?(sessionId: string): {
+      readonly session?: {
+        projections?: { faceOf(key: string): { getSnapshot(): unknown } }
+      }
+    } | undefined
   }
   locale: {
     register(ns: string, dict: { zh: Record<string, string>; en: Record<string, string> }): () => void
@@ -554,6 +604,7 @@ export interface IdeClientContext {
   remote: {
     workspaceFiles: WorkspaceFilesRemote
     $mount(artifact: unknown): Promise<() => void>
+    $stream?: WorkspaceRemoteService['$stream']
   }
   /** DSH right-sidebar tab type registry (from @deepseek-ai/dsh-client-ui-sidebar-right). */
   sidebarRightTabs?: {

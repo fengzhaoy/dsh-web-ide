@@ -91,6 +91,8 @@
     "prepublishOnly": "pnpm run bundle",
     "test:contract": "node scripts/test-remote-contract.mjs",
     "test:manifest": "node scripts/test-typert-manifest.mjs",
+    "test:workspace-location": "node --experimental-strip-types scripts/test-workspace-location.mjs",
+    "test:scope-root": "node --experimental-strip-types scripts/test-scope-root.mjs",
     "test:run-debug": "node scripts/test-run-debug.mjs",
     "test:debugger": "node scripts/test-debugger.mjs"
   },

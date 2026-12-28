@@ -10,6 +10,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { IdeViewInjected, RemoteResult, WorkspaceFileBytes } from '../types.js'
+import { workspaceLocation } from '../types.js'
 import { imageMimeOf, joinRelativePath, renderMarkdown } from './markdown.js'
 import { DiagramManager } from './mermaidDiagram.js'
 import { mermaidToolbarIcons } from './mermaidIcons.js'
@@ -62,6 +63,8 @@ function bytesToBase64(data: Uint8Array): string {
 export interface MarkdownPreviewProps {
   sessionId: string | undefined
   workspaceFiles: IdeViewInjected['workspaceFiles']
+  /** Non-local execution host id for WorkspaceLocation.hostId; undefined = local. */
+  execHostId?: string
   /** Absolute path of the markdown document (link/image resolution base). */
   basePath: string
   /** Current markdown source, fed live from the editor model. */
@@ -79,7 +82,7 @@ export interface MarkdownPreviewProps {
   t: (key: string, params?: Record<string, string | number>) => string
 }
 
-export function MarkdownPreview({ sessionId, workspaceFiles, basePath, content, nonce = 0, scrollRef, onScrollRatio, dark = false, onOpenPath, t }: MarkdownPreviewProps) {
+export function MarkdownPreview({ sessionId, workspaceFiles, execHostId, basePath, content, nonce = 0, scrollRef, onScrollRatio, dark = false, onOpenPath, t }: MarkdownPreviewProps) {
   const html = useMemo(() => renderMarkdown(content), [content])
   const baseDir = useMemo(() => {
     const idx = basePath.replace(/\\/g, '/').lastIndexOf('/')
@@ -143,7 +146,7 @@ const IMAGE_CACHE_LIMIT = 64
         const mime = imageMimeOf(abs)
         if (mime === null) { resolvedRef.current.set(rel, ''); continue }
         try {
-          const res: RemoteResult<WorkspaceFileBytes> = await workspaceFiles.readBytes(sessionId, abs, {}, ctrl.signal)
+          const res: RemoteResult<WorkspaceFileBytes> = await workspaceFiles.readBytes(sessionId, workspaceLocation(abs, execHostId), {}, ctrl.signal)
           if (cancelled) return
           resolvedRef.current.set(rel, res.ok ? 'data:' + mime + ';base64,' + bytesToBase64(res.value.data) : '')
         } catch {
@@ -154,7 +157,7 @@ const IMAGE_CACHE_LIMIT = 64
       }
     })()
     return () => { cancelled = true; ctrl.abort() }
-  }, [html, baseDir, sessionId, workspaceFiles])
+  }, [html, baseDir, sessionId, workspaceFiles, execHostId])
 
   // Apply resolved sources onto the live DOM after every render (cheap pass).
   useEffect(() => {

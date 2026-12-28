@@ -1,5 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import type { GitStatusEntry, IdeToolsRemote, SessionId, WorkspaceDirectoryEntry, WorkspaceDirectoryListing, WorkspaceFilesRemote } from '../types.js'
+import { workspaceLocation } from '../types.js'
 import { Icons } from '../icons.js'
 import { setiFileIcon } from '../setiFileIcon.js'
 import { showContextMenu } from '../ContextMenu.js'
@@ -14,6 +15,8 @@ interface FileTreeProps {
   /** Absolute workspace root (the session cwd). The Host lists absolute paths. */
   rootDir: string
   workspaceFiles: WorkspaceFilesRemote
+  /** Non-local execution host id for WorkspaceLocation.hostId; undefined = local. */
+  execHostId?: string
   activePath: string | undefined
   onOpenFile: (path: string) => void
   t: (key: string, params?: Record<string, string | number>) => string
@@ -244,7 +247,7 @@ function findRow(path: string): HTMLElement | null {
   return document.querySelector<HTMLElement>('.ide-tree-row[data-path="' + CSS.escape(path) + '"]')
 }
 
-export const FileTree = forwardRef<ExplorerHandle, FileTreeProps>(function FileTree({ sessionId, rootDir, workspaceFiles, activePath, onOpenFile, t, gitEntries, ideToolsFull, onFileRenamed, onFileDeleted, onOpenInTerminal }, ref) {
+export const FileTree = forwardRef<ExplorerHandle, FileTreeProps>(function FileTree({ sessionId, rootDir, workspaceFiles, execHostId, activePath, onOpenFile, t, gitEntries, ideToolsFull, onFileRenamed, onFileDeleted, onOpenInTerminal }, ref) {
   /**
    * Multi-selection (VS Code explorer): plain click replaces the set, Ctrl/Cmd
    * click toggles one row, Shift click extends from the anchor. The set only
@@ -306,7 +309,9 @@ export const FileTree = forwardRef<ExplorerHandle, FileTreeProps>(function FileT
 
   const loadDir = useCallback(async (dirPath: string, signal: AbortSignal): Promise<DirState> => {
     try {
-      const result = await workspaceFiles.list(sessionId, dirPath, signal)
+      // DSH 0.4 workspaceFiles RPCs take a WorkspaceLocation ({ path, hostId? })
+      // with an ABSOLUTE path; dirPath is already absolute (root or childPath).
+      const result = await workspaceFiles.list(sessionId, workspaceLocation(dirPath, execHostId), signal)
       if (!result.ok) {
         return { entries: [], truncated: false, loading: false, error: result.error.message }
       }
@@ -318,7 +323,7 @@ export const FileTree = forwardRef<ExplorerHandle, FileTreeProps>(function FileT
       const message = err instanceof Error ? err.message : String(err)
       return { entries: [], truncated: false, loading: false, error: message }
     }
-  }, [sessionId, workspaceFiles, dirLoads])
+  }, [sessionId, workspaceFiles, dirLoads, execHostId])
 
   // Bumped after rename/delete to re-list the root; child nodes watch it too.
   const [refreshKey, setRefreshKey] = useState(0)
@@ -575,7 +580,8 @@ export const FileTree = forwardRef<ExplorerHandle, FileTreeProps>(function FileT
       const targetRel = targetDir === rootDir ? '' : relPathOf(rootDir, targetDir)
       if (clip.op === 'copy') {
         // Sibling names come from a fresh listing so the -copy suffix is accurate.
-        const listed = await workspaceFiles.list(sessionId, targetRel)
+        // DSH 0.4 requires an absolute path in the WorkspaceLocation.
+        const listed = await workspaceFiles.list(sessionId, workspaceLocation(targetDir, execHostId))
         const siblings = new Set<string>(listed.ok ? listed.value.entries.map((e) => e.name) : [])
         const baseName = clip.absPath.slice(clip.absPath.lastIndexOf('/') + 1)
         let newName: string | undefined
@@ -599,7 +605,7 @@ export const FileTree = forwardRef<ExplorerHandle, FileTreeProps>(function FileT
     } finally {
       setPasteBusy(false)
     }
-  }, [clip, pasteBusy, ideToolsFull, rootDir, sessionId, workspaceFiles, t, onFileRenamed])
+  }, [clip, pasteBusy, ideToolsFull, rootDir, sessionId, workspaceFiles, execHostId, t, onFileRenamed])
 
   // --- Drag & drop move (VS Code explorer drag) ---
   const [dragOver, setDragOver] = useState<string | null>(null)
@@ -674,8 +680,8 @@ export const FileTree = forwardRef<ExplorerHandle, FileTreeProps>(function FileT
 
   // --- Download (VS Code explorer "Download..."): readBytes → Blob save ---
   const downloadEntry = useCallback(async (absPath: string) => {
-    const rel = relPathOf(rootDir, absPath)
-    const res = await workspaceFiles.readBytes(sessionId, rel, {})
+    // DSH 0.4 requires an absolute path in the WorkspaceLocation.
+    const res = await workspaceFiles.readBytes(sessionId, workspaceLocation(absPath, execHostId), {})
     if (!res.ok) { setDropError(res.error.message); return }
     const name = absPath.slice(absPath.lastIndexOf('/') + 1)
     const blob = new Blob([res.value.data], { type: 'application/octet-stream' })
@@ -685,7 +691,7 @@ export const FileTree = forwardRef<ExplorerHandle, FileTreeProps>(function FileT
     a.download = name
     a.click()
     URL.revokeObjectURL(url)
-  }, [sessionId, rootDir, workspaceFiles])
+  }, [sessionId, rootDir, workspaceFiles, execHostId])
 
   // --- Open in terminal (VS Code "Open in Integrated Terminal") ---
   const openInTerminal = useCallback((absPath: string) => {

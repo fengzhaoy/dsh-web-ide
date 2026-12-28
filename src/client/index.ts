@@ -240,6 +240,24 @@ const stubIdeTools = new Proxy(stubMethods, {
  * it deadlocks apply. The namespace comes up on the remote service's own fiber
  * independently; the IDE view reads ctx.remote.ideTools lazily at render time
  * (via a getter with a stub fallback), by which point it has settled. */
+/** Read the Session's selected execution host id (DSH 0.4+ projection) or
+ *  undefined for the local filesystem. The projection is omitted on list rows;
+ *  only a held Session binding carries it. Best-effort: returns undefined when
+ *  the host has no exec-host projection or the API is absent (older DSH). */
+function sessionExecHostId(ctx: IdeClientContext, sessionId: string): string | undefined {
+  try {
+    const binding = ctx.sessions.binding?.(sessionId)
+    const face = binding?.session?.projections?.faceOf('workingDirectoryHost')
+    const value = face?.getSnapshot() as { readonly id?: unknown; readonly cwd?: unknown } | null | undefined
+    if (value !== null && typeof value === 'object' && typeof value.id === 'string' && value.id.length > 0 && typeof value.cwd === 'string') {
+      return value.id
+    }
+  } catch {
+    // Projection read is optional; fall back to the local filesystem.
+  }
+  return undefined
+}
+
 export async function apply(ctx: IdeClientContext) {
   // BEFORE anything reads an 'dsh-web-ide.*' key: carry the old 'dsh-ide.*'
   // values over once, so the rename does not wipe stored preferences.
@@ -298,6 +316,8 @@ export async function apply(ctx: IdeClientContext) {
             sessionId,
             cwd,
             workspaceFiles: ctx.remote.workspaceFiles,
+            remote: ctx.remote,
+            execHostId: sessionExecHostId(ctx, sessionId),
             workspaceFilesWrite,
             ideTools: ideToolsFace,
             t,
@@ -364,6 +384,8 @@ export async function apply(ctx: IdeClientContext) {
               sessionId,
               cwd,
               workspaceFiles: ctx.remote.workspaceFiles,
+              remote: ctx.remote,
+              execHostId: sessionExecHostId(ctx, sessionId),
               workspaceFilesWrite,
               ideTools: ideToolsFace,
               t,

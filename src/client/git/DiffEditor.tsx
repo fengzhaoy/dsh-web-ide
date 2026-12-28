@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type * as Monaco from 'monaco-editor'
 import type { GitDiffResult, IdeToolsRemote, SessionId, WorkspaceFilesRemote, WorkspaceFilesWriteRemote, WorkspaceFileWriteIntent } from '../types.js'
+import { workspaceLocation } from '../types.js'
 import { Icons } from '../icons.js'
 import { defineDarkModernTheme } from '../theme.js'
 import { sha256HexText } from '../hashText.js'
@@ -20,6 +21,8 @@ import { installCodiconFont } from '../codiconFontBootstrap.js'
 export interface DiffEditorProps {
   sessionId: SessionId
   cwd: string | undefined
+  /** Non-local execution host id for WorkspaceLocation.hostId; undefined = local. */
+  execHostId?: string
   ideTools: IdeToolsRemote
   /** Workspace-files Remote, used to read the working-tree side directly. */
   workspaceFiles: WorkspaceFilesRemote
@@ -168,7 +171,7 @@ function applyUnifiedDiff(original: string, patch: string): string {
   return out.join('\n')
 }
 
-export function DiffEditor({ sessionId, cwd, ideTools, workspaceFiles, workspaceFilesWrite, path, name, commit, diffKind, onClose, onEditorReady, onGoToDefinition, onSaved, onExternalChange, t }: DiffEditorProps) {
+export function DiffEditor({ sessionId, cwd, execHostId, ideTools, workspaceFiles, workspaceFilesWrite, path, name, commit, diffKind, onClose, onEditorReady, onGoToDefinition, onSaved, onExternalChange, t }: DiffEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const editorRef = useRef<Monaco.editor.IDiffEditor | null>(null)
   const onGoToDefinitionRef = useRef<((line: number, column: number) => void) | null>(null)
@@ -450,7 +453,7 @@ export function DiffEditor({ sessionId, cwd, ideTools, workspaceFiles, workspace
       // missing file means the change is a deletion, so the right side is empty.
       let newText = diff.newContent
       let source = 'host'
-      const fileRes = await workspaceFiles.readBytes(sessionId, path, {}, ctrl.signal)
+      const fileRes = await workspaceFiles.readBytes(sessionId, workspaceLocation(path, execHostId), {}, ctrl.signal)
       if (cancelled) return
       if (fileRes.ok) {
         newText = decodeBytesUtf8(fileRes.value.data)
@@ -463,7 +466,7 @@ export function DiffEditor({ sessionId, cwd, ideTools, workspaceFiles, workspace
       } else if (fileRes.error.code === 'workspace-file/not-found') { newText = ''; source = 'disk' }
       else {
         // Full-file read refused (e.g. over the byte cap): fall back to a text page.
-        const pageRes = await workspaceFiles.read(sessionId, path, { limit: 1_000_000 }, ctrl.signal)
+        const pageRes = await workspaceFiles.read(sessionId, workspaceLocation(path, execHostId), { limit: 1_000_000 }, ctrl.signal)
         if (cancelled) return
         if (pageRes.ok) { newText = pageRes.value.text; source = 'disk' }
       }
@@ -649,7 +652,7 @@ export function DiffEditor({ sessionId, cwd, ideTools, workspaceFiles, workspace
           setReloadNonce((n) => n + 1)
           return
         }
-        const fileRes = await workspaceFiles.readBytes(sessionId, path, {}, ctrl.signal)
+        const fileRes = await workspaceFiles.readBytes(sessionId, workspaceLocation(path, execHostId), {}, ctrl.signal)
         if (cancelled || dirtyRef.current) return
         if (fileRes.ok) {
           newText = decodeBytesUtf8(fileRes.value.data)
@@ -700,7 +703,7 @@ export function DiffEditor({ sessionId, cwd, ideTools, workspaceFiles, workspace
       poll = setInterval(() => {
         if (cancelled || dirtyRef.current || reloading) return
         reloading = true
-        void workspaceFiles.stat(sessionId, path, ctrl.signal).then((res) => {
+        void workspaceFiles.stat(sessionId, workspaceLocation(path, execHostId), ctrl.signal).then((res) => {
           if (cancelled || dirtyRef.current) return
           if (!res.ok) {
             // The file vanished externally: refresh once to show the deletion
@@ -741,7 +744,7 @@ export function DiffEditor({ sessionId, cwd, ideTools, workspaceFiles, workspace
       for (const model of models) model.dispose()
       models = []
     }
-  }, [sessionId, cwd, ideTools, workspaceFiles, path, commitSha, commitPath, commitOldPath, diffKind, reloadNonce])
+  }, [sessionId, cwd, ideTools, workspaceFiles, execHostId, path, commitSha, commitPath, commitOldPath, diffKind, reloadNonce])
 
   return (
     <div className="ide-diff-root">

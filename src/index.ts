@@ -140,7 +140,7 @@ async function resolveWorkspacePathReal(workspaceRoot: string, relPath: string):
  */
 async function assertWritable(
   ctx: WritePolicyContext,
-  scope: { sessionId: string; workspaceRoot: string },
+  scope: WorkspaceFileScopeLike,
   abs: string,
   relPath: string,
 ): Promise<void> {
@@ -298,6 +298,64 @@ interface SessionsSeam {
 interface SandboxPolicySeam {
   resolve(request?: { session?: unknown }): SandboxWritePolicy
 }
+
+/**
+ * The `workspaceFileScope` object the typert lookup resolves for every
+ * ideTools method. Older DSH builds carried a flat `workspaceRoot`; DSH 0.4+
+ * resolves `{ sessionId, roots: [{ host, rootDir }] }` instead (see
+ * dsh-api-workspace-files scope-auth: WorkspaceFileScope no longer has
+ * `workspaceRoot`). Reading `.workspaceRoot` on 0.4 therefore yields
+ * undefined and every git/file method saw "no workspace".
+ */
+interface WorkspaceFileScopeLike {
+  readonly sessionId?: string
+  readonly workspaceRoot?: string
+  readonly roots?: ReadonlyArray<{ readonly rootDir?: string }>
+}
+
+/** Resolve the workspace root from the lookup scope (0.4 roots or legacy flat). */
+function scopeWorkspaceRoot(scope: WorkspaceFileScopeLike | undefined): string {
+  if (scope === undefined) return ''
+  if (typeof scope.workspaceRoot === 'string' && scope.workspaceRoot.length > 0) return scope.workspaceRoot
+  if (Array.isArray(scope.roots)) {
+    for (const root of scope.roots) {
+      if (typeof root?.rootDir === 'string' && root.rootDir.length > 0) return root.rootDir
+    }
+  }
+  return ''
+}
+
+/**
+ * Resolve the workspace root for one ideTools invocation across DSH versions.
+ *
+ * DSH 0.4's workspaceFileScope lookup (dsh-api-workspace-files) returns
+ * `{ sessionId, roots }` and NO `workspaceRoot` — reading it yields undefined
+ * and silently turned gitStatus into an empty non-repo. The live Session
+ * carries the authoritative root via sandboxPolicy.resolve({ session }) and
+ * session.header.cwd; the lookup roots are the last resort.
+ */
+function resolveScopeWorkspaceRoot(ctx: WritePolicyContext, scope: WorkspaceFileScopeLike): string {
+  // 1. Legacy flat scope (DSH < 0.4) carries the root directly. An explicit
+  //    empty/absent string is the caller's "no workspace" signal when the
+  //    legacy shape is in use (no `roots` list).
+  if (typeof scope.workspaceRoot === 'string') return scope.workspaceRoot
+  // 2. DSH 0.4+ resolved scope: roots[] is the lookup's authorized binding.
+  const fromRoots = scopeWorkspaceRoot(scope)
+  if (fromRoots.length > 0) return fromRoots
+  // 3. DSH 0.4 hosts resolve the same root through the live Session's policy.
+  const sandboxPolicy = ctx.get?.('sandboxPolicy') as SandboxPolicySeam | undefined
+  const sessions = ctx.get?.('sessions') as SessionsSeam | undefined
+  const session = scope.sessionId !== undefined ? sessions?.get(scope.sessionId) : undefined
+  if (sandboxPolicy !== undefined) {
+    try {
+      const resolved = sandboxPolicy.resolve(session === undefined ? {} : { session })
+      if (typeof resolved.workspaceRoot === 'string' && resolved.workspaceRoot.length > 0) return resolved.workspaceRoot
+    } catch { /* fall through to header.cwd */ }
+  }
+  const cwd = session?.header?.cwd
+  if (typeof cwd === 'string' && cwd.length > 0) return cwd
+  return ''
+}
 /**
  * The host context slice a write fence is resolved from (see writePolicyFor),
  * reached through cordis's soft lookup rather than `static inject`: a plugin
@@ -323,10 +381,10 @@ interface WritePolicyContext {
  * manager's working directory) then denies every save to a file that the
  * Session, and the browser, consider plainly inside the workspace.
  *
- * `scope.workspaceRoot` is host-derived — the typert `workspaceFileScope` lookup
- * fills it from the same `header.cwd` the policy would read — so it stands in
- * for the Session's directory when the Session is no longer live (a save racing
- * a reconnect) and is used verbatim then.
+ * `scope.workspaceRoot` (legacy DSH < 0.4) or the 0.4 lookup's `roots[0].rootDir`
+ * is host-derived from the same `header.cwd` the policy would read — so it
+ * stands in for the Session's directory when the Session is no longer live
+ * (a save racing a reconnect) and is used verbatim then.
  *
  * An absent policy service means an unsandboxed backend, which ignores the
  * argument entirely; returning undefined rather than inventing a mode keeps this
@@ -334,14 +392,14 @@ interface WritePolicyContext {
  */
 function writePolicyFor(
   ctx: WritePolicyContext,
-  scope: { sessionId: string; workspaceRoot: string },
+  scope: WorkspaceFileScopeLike,
 ): SandboxWritePolicy | undefined {
   const sandboxPolicy = ctx.get?.('sandboxPolicy') as SandboxPolicySeam | undefined
   if (sandboxPolicy === undefined) return undefined
   const sessions = ctx.get?.('sessions') as SessionsSeam | undefined
-  const session = sessions?.get(scope.sessionId)
+  const session = scope.sessionId !== undefined ? sessions?.get(scope.sessionId) : undefined
   const policy = sandboxPolicy.resolve(session === undefined ? {} : { session })
-  return { mode: policy.mode, workspaceRoot: scope.workspaceRoot || policy.workspaceRoot }
+  return { mode: policy.mode, workspaceRoot: scopeWorkspaceRoot(scope) || policy.workspaceRoot }
 }
 
 /**
@@ -867,11 +925,11 @@ export class IdeTools extends TypertRemoteService {
 
   /** Workspace grep reusing dsh-tool-fs-search's ripgrep machinery verbatim. */
   async search(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     query: { pattern: string; include?: string; exclude?: string; path?: string; caseSensitive: boolean; regex?: boolean },
     signal: AbortSignal,
   ): Promise<IdeSearchResult> {
-    const { workspaceRoot } = workspaceFileScope
+    const workspaceRoot = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     if (query.pattern.length === 0) throw new RemoteError('ide-tools/bad-request', 'pattern is empty', {})
     const input: { pattern: string; include?: string; exclude?: string; path?: string } = { pattern: query.pattern }
     if (query.include !== undefined && query.include.length > 0) input.include = query.include
@@ -925,11 +983,11 @@ export class IdeTools extends TypertRemoteService {
    * clobbered — the caller lists the skips so the user can retry them.
    */
   async searchReplace(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     query: { pattern: string; replacement: string; include?: string; exclude?: string; path?: string; caseSensitive: boolean; regex?: boolean; preserveCase?: boolean },
     signal: AbortSignal,
   ): Promise<{ changed: string[]; replacements: number; skipped: { path: string; reason: string }[] }> {
-    const { workspaceRoot } = workspaceFileScope
+    const workspaceRoot = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     if (query.pattern.length === 0) throw new RemoteError('ide-tools/bad-request', 'pattern is empty', {})
     const input: { pattern: string; include?: string; exclude?: string; path?: string } = { pattern: query.pattern }
     if (query.include !== undefined && query.include.length > 0) input.include = query.include
@@ -1004,11 +1062,11 @@ export class IdeTools extends TypertRemoteService {
 
   /** Spawn one interactive login shell in the workspace root. */
   async terminalOpen(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     spec: { cols: number; rows: number; command?: string; cwd?: string },
     signal: AbortSignal,
   ): Promise<IdeTerminalOpenResult> {
-    const { workspaceRoot } = workspaceFileScope
+    const workspaceRoot = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     // "Open in Integrated Terminal" spawns the shell already inside the chosen
     // directory. The path stays inside the workspace (empty string = the root).
     let spawnCwd = workspaceRoot
@@ -1055,7 +1113,7 @@ export class IdeTools extends TypertRemoteService {
     const id = 't' + ++this.counter + '-' + Date.now().toString(36)
     const entry: TerminalEntry = {
       id,
-      ownerSessionId: workspaceFileScope.sessionId,
+      ownerSessionId: workspaceFileScope.sessionId ?? '',
       handle: handle as unknown as TerminalEntry['handle'],
       log: [],
       logBytes: 0,
@@ -1076,11 +1134,11 @@ export class IdeTools extends TypertRemoteService {
    * show program output, and `terminate` kills the whole group.
    */
   async debugOpen(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     spec: { path: string; args?: string[]; cwd?: string; port?: number; breakOnStart?: boolean },
     _signal: AbortSignal,
   ): Promise<IdeDebugOpenResult> {
-    const { workspaceRoot } = workspaceFileScope
+    const workspaceRoot = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     // A path that refuses to resolve (escaping '..', a foreign absolute path) is
     // a bad request, not a spawn failure: reporting it as a spawn failure hid
     // the actual cause behind "the debug target could not start".
@@ -1129,7 +1187,7 @@ export class IdeTools extends TypertRemoteService {
       throw err
     }
     const id = 'd' + ++this.counter + '-' + Date.now().toString(36)
-    this.debugTargets.set(id, { id, ownerSessionId: workspaceFileScope.sessionId, handle })
+    this.debugTargets.set(id, { id, ownerSessionId: workspaceFileScope.sessionId ?? '', handle })
     return { targetId: id, wsUrl }
   }
 
@@ -1175,7 +1233,7 @@ export class IdeTools extends TypertRemoteService {
    *  (no-such-debug-target), so a caller cannot probe which targets exist —
    *  the same rule ownedTerminal() applies to terminals. */
   async debugTerminate(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     targetId: string,
     _signal: AbortSignal,
   ): Promise<void> {
@@ -1188,7 +1246,7 @@ export class IdeTools extends TypertRemoteService {
   }
 
   /** Look up a debug target and verify the caller's Session owns it. */
-  private ownedDebugTarget(scope: { sessionId: string }, targetId: string): DebugTargetEntry {
+  private ownedDebugTarget(scope: WorkspaceFileScopeLike, targetId: string): DebugTargetEntry {
     const entry = this.debugTargets.get(targetId)
     if (entry === undefined || entry.ownerSessionId !== scope.sessionId) {
       throw new RemoteError('ide-tools/no-such-debug-target', 'debug target ' + JSON.stringify(targetId) + ' is not open', { targetId })
@@ -1202,11 +1260,12 @@ export class IdeTools extends TypertRemoteService {
    * untouched by design so this feature can be removed wholesale.
    */
   async vscodeOpen(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     spec: { restart?: boolean },
     _signal: AbortSignal,
   ): Promise<IdeVscodeInfo> {
-    const { sessionId, workspaceRoot } = workspaceFileScope
+    const sessionId = workspaceFileScope.sessionId ?? ""
+    const workspaceRoot = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     const existing = this.vscodeServers.get(sessionId)
     if (existing !== undefined && spec.restart !== true) {
       const ready = await this.probeVscode(existing)
@@ -1259,13 +1318,13 @@ export class IdeTools extends TypertRemoteService {
 
   /** Current state of this Session's VS Code server, if any. */
   async vscodeStatus(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     _signal: AbortSignal,
   ): Promise<IdeVscodeInfo | null> {
-    const server = this.vscodeServers.get(workspaceFileScope.sessionId)
+    const server = this.vscodeServers.get(workspaceFileScope.sessionId ?? '')
     if (server === undefined) return null
     return {
-      url: workspaceUrl(server.origin, workspaceFileScope.workspaceRoot),
+      url: workspaceUrl(server.origin, resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)),
       port: server.port,
       ready: await this.probeVscode(server),
     }
@@ -1273,11 +1332,11 @@ export class IdeTools extends TypertRemoteService {
 
   /** Stop this Session's VS Code server. */
   async vscodeStop(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     _signal: AbortSignal,
   ): Promise<void> {
-    void workspaceFileScope.workspaceRoot
-    await this.stopVscode(workspaceFileScope.sessionId)
+    void resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
+    await this.stopVscode(workspaceFileScope.sessionId ?? '')
   }
 
   /** One HTTP probe: is the workbench serving? */
@@ -1303,7 +1362,7 @@ export class IdeTools extends TypertRemoteService {
    *  terminal* entry point must go through this instead of a bare `get()`.
    *  A foreign id is reported exactly like a missing one (no-such-terminal):
    *  distinguishing them would let a caller probe which terminals exist. */
-  private ownedTerminal(scope: { sessionId: string }, terminalId: string): TerminalEntry {
+  private ownedTerminal(scope: WorkspaceFileScopeLike, terminalId: string): TerminalEntry {
     const entry = this.terminals.get(terminalId)
     if (entry === undefined || entry.ownerSessionId !== scope.sessionId) {
       throw new RemoteError('ide-tools/no-such-terminal', 'terminal ' + JSON.stringify(terminalId) + ' is not open', {})
@@ -1374,7 +1433,7 @@ export class IdeTools extends TypertRemoteService {
 
   /** Deliver one input chunk to the terminal. */
   async terminalWrite(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     terminalId: string,
     data: string,
     _signal: AbortSignal,
@@ -1387,7 +1446,7 @@ export class IdeTools extends TypertRemoteService {
 
   /** Signal the terminal's foreground process group (e.g. Ctrl+C as SIGINT). */
   async terminalSignal(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     terminalId: string,
     signalName: 'SIGINT' | 'SIGTERM' | 'SIGKILL' | 'SIGTSTP' | 'SIGHUP',
     _signal: AbortSignal,
@@ -1398,7 +1457,7 @@ export class IdeTools extends TypertRemoteService {
 
   /** Terminate the whole terminal session and drop it from the registry. */
   async terminalTerminate(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     terminalId: string,
     _signal: AbortSignal,
   ): Promise<void> {
@@ -1424,7 +1483,7 @@ export class IdeTools extends TypertRemoteService {
    *  shows a different viewport, so prompt wrapping, line editing, and
    *  full-screen apps (vim, less) all misbehave. */
   async terminalResize(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     terminalId: string,
     cols: number,
     rows: number,
@@ -1438,7 +1497,7 @@ export class IdeTools extends TypertRemoteService {
 
   /** Stream one terminal's output: replay log first, then live frames. */
   async *terminalOutput(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     terminalId: string,
     signal: AbortSignal,
   ): AsyncGenerator<IdeTerminalOutputFrame, void, void> {
@@ -1701,10 +1760,10 @@ export class IdeTools extends TypertRemoteService {
 
   /** Snapshot the workspace's git status (branch, ahead/behind, changed files). */
   async gitStatus(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     signal: AbortSignal | undefined,
   ): Promise<GitStatusResult> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     const EMPTY: GitStatusResult = {
       notARepo: true, branch: undefined, upstream: undefined, ahead: 0, behind: 0,
       detached: false, entries: [], clean: true,
@@ -1740,11 +1799,11 @@ export class IdeTools extends TypertRemoteService {
    * adding a push transport.
    */
   async gitWaitChanged(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     options: { since: number; timeoutMs?: number },
     signal: AbortSignal | undefined,
   ): Promise<{ version: number }> {
-    const root = workspaceFileScope.workspaceRoot
+    const root = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     if (!root) return { version: options.since }
     // Clamp the wait: a shorter poll keeps aborts responsive, a longer one
     // saves requests. 25s sits under every common proxy idle timeout.
@@ -1755,10 +1814,10 @@ export class IdeTools extends TypertRemoteService {
 
   /** List local branches with ahead/behind and last-commit metadata. */
   async gitBranches(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     signal: AbortSignal | undefined,
   ): Promise<GitBranchesResult> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     const EMPTY: GitBranchesResult = { notARepo: true, branches: [], current: undefined }
     try {
       // %00 delim: refname, upstream, ahead, behind, objectname, committerdate, HEAD
@@ -1881,11 +1940,11 @@ export class IdeTools extends TypertRemoteService {
    *  records, so multi-line data can never split a page. scope: 'current' =
    *  HEAD history, 'all' = every ref, 'branch' = one named ref. */
   async gitLog(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     options: { limit?: number; skip?: number; scope?: 'current' | 'all' | 'branch'; ref?: string },
     signal: AbortSignal | undefined,
   ): Promise<GitLogResult> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     const EMPTY: GitLogResult = {
       notARepo: true, commits: [], hasMore: false,
       head: undefined, currentBranch: undefined, upstream: undefined, detached: false,
@@ -1953,12 +2012,12 @@ export class IdeTools extends TypertRemoteService {
    *  Directories are NOT followed through renames (matching VS Code, which
    *  only sets follow for files). */
   async gitTimeline(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     path: string,
     options: { limit?: number; skip?: number },
     signal: AbortSignal | undefined,
   ): Promise<GitTimelineResult> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     const EMPTY: GitTimelineResult = { notARepo: true, entries: [] }
     try {
       if (!cwd) return EMPTY
@@ -2005,11 +2064,11 @@ export class IdeTools extends TypertRemoteService {
    *  Merge commits diff against their FIRST parent; root commits diff
    *  against the empty tree (git diff-tree --root). */
   async gitCommitDetails(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     sha: string,
     signal: AbortSignal | undefined,
   ): Promise<GitCommitDetailsResult> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     IdeTools.assertGitRevision(sha, 'commit hash')
     if (!/^[0-9a-fA-F]{4,40}$/.test(sha)) throw new RemoteError('ide-tools/bad-request', 'invalid commit hash', {})
     const meta = (
@@ -2112,13 +2171,13 @@ export class IdeTools extends TypertRemoteService {
    *  details -> per-file diff). Same base rules as gitCommitDetails; the new
    *  side is the COMMIT's blob — never the working tree. */
   async gitCommitFileDiff(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     sha: string,
     path: string,
     oldPath: string | undefined,
     signal: AbortSignal | undefined,
   ): Promise<GitDiffResult> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     IdeTools.assertGitRevision(sha, 'commit hash')
     if (!/^[0-9a-fA-F]{4,40}$/.test(sha)) throw new RemoteError('ide-tools/bad-request', 'invalid commit hash', {})
     if (path.length === 0) throw new RemoteError('ide-tools/bad-request', 'path is empty', {})
@@ -2161,11 +2220,11 @@ export class IdeTools extends TypertRemoteService {
   /** Check out a branch, a remote branch (creating the local tracking branch
    *  via -b), or a detached commit (graph + branches views). */
   async gitCheckout(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     spec: { ref: string; localName?: string; detach?: boolean },
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     const ref = spec?.ref ?? ''
     IdeTools.assertGitRevision(ref, 'branch name')
     try {
@@ -2188,13 +2247,13 @@ export class IdeTools extends TypertRemoteService {
   /** Create a branch at HEAD (or an explicit revision), optionally checking
    *  it out (branches view + graph context menu -> Create Branch). */
   async gitCreateBranch(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     name: string,
     revision: string | undefined,
     checkout: boolean | undefined,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     if (name.length === 0 || name.startsWith('-')) {
       throw new RemoteError('ide-tools/bad-request', 'invalid branch name', {})
     }
@@ -2211,12 +2270,12 @@ export class IdeTools extends TypertRemoteService {
   /** Delete a LOCAL branch (-d, or -D when force). Remote branches are never
    *  touched from the UI. */
   async gitDeleteBranch(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     name: string,
     force: boolean | undefined,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     if (name.length === 0 || name.startsWith('-')) {
       throw new RemoteError('ide-tools/bad-request', 'invalid branch name', {})
     }
@@ -2231,10 +2290,10 @@ export class IdeTools extends TypertRemoteService {
   /** Fetch remotes with prune (graph + branches toolbar -> Fetch). Prefers
    *  'origin'; falls back to --all when origin is not configured. */
   async gitFetch(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     try {
       const remotes = (await this.runGit(cwd, ['remote'], signal)).split('\n').map((r) => r.trim()).filter((r) => r.length > 0)
       if (remotes.length === 0) {
@@ -2254,12 +2313,12 @@ export class IdeTools extends TypertRemoteService {
 
   /** Fetch a unified diff (and old/new content) for one path. */
   async gitDiff(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     path: string,
     kind: 'unstaged' | 'staged' | 'head',
     signal: AbortSignal | undefined,
   ): Promise<GitDiffResult> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     const language = this.detectLanguage(path)
     // Detect image file
     const ext = path.slice(path.lastIndexOf('.') + 1).toLowerCase()
@@ -2425,10 +2484,10 @@ export class IdeTools extends TypertRemoteService {
    *  branch, so host methods return PLAIN business values (the transport
    *  always wraps them into { ok, value } itself). */
   async gitStageAll(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     if (!cwd) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
     try {
       await this.runGit(cwd, ['add', '-A'], signal)
@@ -2440,11 +2499,11 @@ export class IdeTools extends TypertRemoteService {
 
   /** Stage one path (git add -- path). Untracked files become staged adds. */
   async gitStage(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     path: string,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     if (!cwd) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
     if (path.length === 0) throw new RemoteError('ide-tools/bad-request', 'path is empty', {})
     try {
@@ -2463,11 +2522,11 @@ export class IdeTools extends TypertRemoteService {
    * the index and leaves the rest of the working tree alone.
    */
   async gitStagePatch(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     patch: string,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     if (!cwd) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
     if (patch.trim().length === 0) throw new RemoteError('ide-tools/bad-request', 'patch is empty', {})
     try {
@@ -2485,11 +2544,11 @@ export class IdeTools extends TypertRemoteService {
    * to the index in reverse, so the selected hunks leave the staged set.
    */
   async gitUnstagePatch(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     patch: string,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     if (!cwd) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
     if (patch.trim().length === 0) throw new RemoteError('ide-tools/bad-request', 'patch is empty', {})
     try {
@@ -2504,11 +2563,11 @@ export class IdeTools extends TypertRemoteService {
    *  A newly-added (previously untracked) file becomes untracked again; a
    *  staged modification drops back to the working-tree group. */
   async gitUnstage(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     path: string,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     if (!cwd) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
     if (path.length === 0) throw new RemoteError('ide-tools/bad-request', 'path is empty', {})
     try {
@@ -2521,10 +2580,10 @@ export class IdeTools extends TypertRemoteService {
 
   /** Unstage everything (git reset HEAD, VS Code's staged-group "−" action). */
   async gitUnstageAll(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     if (!cwd) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
     try {
       // In an UNBORN repository (git init, nothing committed) `reset HEAD`
@@ -2543,10 +2602,10 @@ export class IdeTools extends TypertRemoteService {
    *  Changes"): reset the index to HEAD, rewrite the working tree from it,
    *  and remove every untracked file. Destructive — the UI confirms first. */
   async gitDiscardAll(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     if (!cwd) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
     try {
       // Staged renames keep a phantom index entry after reset unless the
@@ -2587,11 +2646,11 @@ export class IdeTools extends TypertRemoteService {
    *    conflict to the HEAD content
    */
   async gitDiscard(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     entry: { path: string; oldPath?: string; kind: GitStatusEntry['kind'] },
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     if (!cwd) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
     const { path, oldPath, kind } = entry
     if (path.length === 0) throw new RemoteError('ide-tools/bad-request', 'path is empty', {})
@@ -2635,12 +2694,12 @@ export class IdeTools extends TypertRemoteService {
    * all refused). Refuses an existing target instead of overwriting.
    */
   async fileRename(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     path: string,
     newName: string,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot } = workspaceFileScope
+    const workspaceRoot = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     try {
       if (!workspaceRoot) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
       if (path.length === 0 || newName.length === 0) throw new RemoteError('ide-tools/bad-request', 'path and name are required', {})
@@ -2671,12 +2730,12 @@ export class IdeTools extends TypertRemoteService {
    * fileRename; an already-gone path counts as success (idempotent).
    */
   async fileDelete(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     path: string,
     kind: 'file' | 'directory',
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot } = workspaceFileScope
+    const workspaceRoot = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     try {
       if (!workspaceRoot) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
       if (path.length === 0) throw new RemoteError('ide-tools/bad-request', 'path is required', {})
@@ -2698,12 +2757,12 @@ export class IdeTools extends TypertRemoteService {
    * fileRename/fileDelete.
    */
   async fileCreate(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     path: string,
     kind: 'file' | 'directory',
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot } = workspaceFileScope
+    const workspaceRoot = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     try {
       if (!workspaceRoot) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
       if (path.length === 0) throw new RemoteError('ide-tools/bad-request', 'path is required', {})
@@ -2733,13 +2792,13 @@ export class IdeTools extends TypertRemoteService {
    * drag-drop guards. The optional explicit newName resolves name collisions
    * the caller already knows about (e.g. suffix "- copy"). */
   async fileMove(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     path: string,
     targetDir: string,
     opts: { newName?: string } | undefined,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot } = workspaceFileScope
+    const workspaceRoot = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     try {
       if (!workspaceRoot) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
       // targetDir === '' legitimately means "the workspace root": the next line
@@ -2791,13 +2850,13 @@ export class IdeTools extends TypertRemoteService {
    * target directory. An existing target is refused unless the caller passes
    * an explicit newName (the UI derives "- copy" style suffixes). */
   async fileCopy(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     path: string,
     targetDir: string,
     opts: { newName?: string } | undefined,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot } = workspaceFileScope
+    const workspaceRoot = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     try {
       if (!workspaceRoot) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
       // targetDir === '' legitimately means "the workspace root": the next line
@@ -2865,13 +2924,13 @@ export class IdeTools extends TypertRemoteService {
    * feed, and the agent's view of the tree, would not see it.
    */
   async writeFile(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     path: string,
     content: string,
     intent: WorkspaceFileWriteIntent | undefined,
     signal: AbortSignal | undefined,
   ): Promise<WorkspaceFileWriteResult> {
-    const { workspaceRoot } = workspaceFileScope
+    const workspaceRoot = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     try {
       if (!workspaceRoot) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
       if (path.length === 0) throw new RemoteError('ide-tools/bad-request', 'path is required', {})
@@ -2942,13 +3001,13 @@ export class IdeTools extends TypertRemoteService {
    * version intent.
    */
   async writeFileBytes(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     path: string,
     base64: string,
     intent: WorkspaceFileWriteIntent | undefined,
     signal: AbortSignal | undefined,
   ): Promise<WorkspaceFileWriteResult> {
-    const { workspaceRoot } = workspaceFileScope
+    const workspaceRoot = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     try {
       if (!workspaceRoot) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
       if (path.length === 0) throw new RemoteError('ide-tools/bad-request', 'path is required', {})
@@ -3029,7 +3088,7 @@ export class IdeTools extends TypertRemoteService {
    * cannot be produced is not a failure the user needs to see.
    */
   async completeInline(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     params: {
       path: string
       before: string
@@ -3170,11 +3229,11 @@ export class IdeTools extends TypertRemoteService {
    * instead of silently reasoning over a cut-off file.
    */
   async pushDirtyBuffers(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     buffers: ReadonlyArray<{ path: string; text: string }>,
     signal: AbortSignal | undefined,
   ): Promise<{ accepted: number }> {
-    const sessionId = workspaceFileScope.sessionId
+    const sessionId = workspaceFileScope.sessionId ?? ''
     const next = new Map<string, DirtyBufferEntry>()
     const now = Date.now()
     for (const buffer of buffers) {
@@ -3204,11 +3263,11 @@ export class IdeTools extends TypertRemoteService {
    * case and must be cheap. Pass nothing to list every dirty buffer.
    */
   async dirtyBuffers(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     path: string | undefined,
     signal: AbortSignal | undefined,
   ): Promise<{ entries: ReadonlyArray<DirtyBufferEntry> }> {
-    const store = this.dirtyStore.get(workspaceFileScope.sessionId)
+    const store = this.dirtyStore.get(workspaceFileScope.sessionId ?? '')
     if (store === undefined) return { entries: [] }
     if (path !== undefined && path.length > 0) {
       const entry = store.get(path)
@@ -3227,11 +3286,11 @@ export class IdeTools extends TypertRemoteService {
    * The root path ('') opens the workspace root itself.
    */
   async fileReveal(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     path: string,
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    const { workspaceRoot } = workspaceFileScope
+    const workspaceRoot = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     try {
       if (!workspaceRoot) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
       // '' (the tree root) is allowed here: it reveals the workspace root itself.
@@ -3281,7 +3340,7 @@ export class IdeTools extends TypertRemoteService {
   /** The host OS family, so the client can label the reveal action like VS Code
    *  (Reveal in Finder / Reveal in File Explorer / Open Containing Folder). */
   async hostPlatform(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     signal: AbortSignal | undefined,
   ): Promise<string> {
     return process.platform
@@ -3293,12 +3352,12 @@ export class IdeTools extends TypertRemoteService {
    *  via --no-edit), signoff adds a Signed-off-by trailer (-s), push runs
    *  git push after the commit, sync runs git pull then git push. */
   async gitCommit(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     message: string,
     options: { amend?: boolean; signoff?: boolean; push?: boolean; sync?: boolean; autoStage?: boolean },
     signal: AbortSignal | undefined,
   ): Promise<{ committed: boolean; hash?: string; pushed?: boolean }> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     const opts = options ?? {}
     try {
       // VS Code's smart-commit model: stage everything UNLESS the caller says
@@ -3424,11 +3483,11 @@ export class IdeTools extends TypertRemoteService {
    *  no upstream (the "Publish Branch" button). Raw git stderr surfaces so a
    *  missing remote/upstream stays diagnosable. */
   async gitSync(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     action: 'sync' | 'publish' | 'pull' | 'push',
     signal: AbortSignal | undefined,
   ): Promise<{ pushed: boolean }> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     try {
       if (action === 'pull') {
         // VS Code's "Pull" command: plain pull (fails with git's own message
@@ -3489,10 +3548,10 @@ export class IdeTools extends TypertRemoteService {
    * the commit input. A client abort surfaces as the ide-tools/aborted code.
    */
   async gitGenerateCommitMessage(
-    workspaceFileScope: { sessionId: string; workspaceRoot: string },
+    workspaceFileScope: WorkspaceFileScopeLike,
     signal: AbortSignal | undefined,
   ): Promise<{ message: string }> {
-    const { workspaceRoot: cwd } = workspaceFileScope
+    const cwd = resolveScopeWorkspaceRoot(this.ctx as never, workspaceFileScope)
     try {
       if (!cwd) throw new RemoteError('ide-tools/no-workspace', 'workspace root is not set', {})
 

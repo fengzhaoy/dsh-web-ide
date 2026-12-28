@@ -44,7 +44,8 @@ import { ideSettings, ideKeybindings, ideSnippets, applyEditorOptions, chordMatc
 import { notifications } from './notifications.js'
 import type { OpenTab } from './editor/TabBar.js'
 import { detectLanguage } from './language.js'
-import type { IdeVscodeInfo, IdeViewInjected, RemoteResult, WorkspaceFileBytes, WorkspaceFileStat, WorkspaceFileText } from './types.js'
+import type { IdeVscodeInfo, IdeViewInjected, RemoteResult, WorkspaceFileBytes, WorkspaceFileStat, WorkspaceFileText, WorkspaceLocation, WorkspaceRemoteService } from './types.js'
+import { workspaceLocation } from './types.js'
 import { publishActiveFile, registerIdeMount, syncSidebarHighlight, takePendingOpenPath, unregisterIdeMount } from './sidebarBridge.js'
 import { installMonacoWorker } from './monacoWorkerBootstrap.js'
 import { installCodiconFont } from './codiconFontBootstrap.js'
@@ -157,6 +158,79 @@ const ideEditor = {
     }
     return this.editor
   },
+}
+
+/** The frame shape the watch loop consumes. On DSH 0.4 `changes()` opens a
+ *  RemoteStreamHandle that yields decoded frames directly; older builds
+ *  returned an async-iterable of the same frame vocabulary. */
+type WorkspaceWatchFrames = AsyncIterable<import('./types.js').WorkspaceFileWatchFrame> & { dispose?: () => Promise<void> | void }
+
+/**
+ * Open the workspace change watch across DSH versions.
+ *
+ * DSH 0.4's generated `workspaceFiles.changes(sessionId, location)` both takes
+ * a WorkspaceLocation and returns a RemoteStreamHandle. When the Remote service
+ * exposes the official `$stream` supervisor (0.4+), wrap the handle the same
+ * way the built-in Files sidebar does so carrier reconnect is handled; older
+ * hosts return a plain async-iterable and are iterated directly.
+ */
+function streamWorkspaceChanges(
+  remote: WorkspaceRemoteService | undefined,
+  workspaceFiles: IdeViewInjected['workspaceFiles'],
+  sessionId: string,
+  location: WorkspaceLocation,
+  signal?: AbortSignal,
+): WorkspaceWatchFrames {
+  const root = location.path
+  const open = (lifetime: AbortSignal) => workspaceFiles.changes(sessionId, location, lifetime)
+  if (remote?.$stream !== undefined) {
+    const stream = remote.$stream<import('./types.js').WorkspaceFileWatchFrame>({
+      name: 'directory ' + root,
+      open,
+      ended: () => new Error('Directory watch ended: ' + root),
+    })
+    const abort = () => { void stream.dispose?.() }
+    if (signal !== undefined) {
+      if (signal.aborted) { void stream.dispose?.(); return emptyFrames() }
+      signal.addEventListener('abort', abort, { once: true })
+    }
+    return {
+      dispose: async () => {
+        signal?.removeEventListener('abort', abort)
+        await stream.dispose?.()
+      },
+      [Symbol.asyncIterator]: async function* () {
+        try {
+          for await (const item of stream) {
+            if (signal?.aborted) break
+            if (item.value.kind === 'ready') item.accept()
+            yield item.value
+          }
+        } finally {
+          await stream.dispose?.()
+        }
+      },
+    }
+  }
+  // Older DSH: changes() returns a plain async-iterable of frames.
+  const frames = open(signal ?? new AbortController().signal)
+  return {
+    dispose: () => {
+      const handle = frames as { dispose?: () => Promise<void> | void }
+      return handle.dispose?.()
+    },
+    [Symbol.asyncIterator]: () => frames[Symbol.asyncIterator](),
+  }
+}
+
+function emptyFrames(): WorkspaceWatchFrames {
+  return {
+    [Symbol.asyncIterator]: () => ({ next: async () => ({ value: undefined, done: true as const }) }),
+  }
+}
+
+function disposeWorkspaceChanges(frames: WorkspaceWatchFrames): void {
+  try { void frames.dispose?.() } catch { /* best-effort */ }
 }
 
 /** Cross-mount keybinding bridge: the singleton editor's handlers
@@ -408,8 +482,11 @@ async function loadFileContent(
   sessionId: string,
   path: string,
   signal: AbortSignal,
+  hostId?: string,
 ): Promise<OpenFileResult> {
-  const statRes: RemoteResult<WorkspaceFileStat> = await wf.stat(sessionId, path, signal)
+  // DSH 0.4: workspaceFiles RPCs take a WorkspaceLocation ({ path, hostId? }).
+  const location = workspaceLocation(path, hostId)
+  const statRes: RemoteResult<WorkspaceFileStat> = await wf.stat(sessionId, location, signal)
   if (!statRes.ok) return { text: '', version: '', truncated: false, lines: 0, error: resultError(statRes) }
   const stat = statRes.value
   // Images render as <img>, PDFs in an <iframe>, never as Monaco text.
@@ -417,7 +494,7 @@ async function loadFileContent(
   // it doubles as the binary reader.
   const binary = binaryMimeOf(path)
   if (binary !== null) {
-    const imgRes: RemoteResult<WorkspaceFileBytes> = await wf.readBytes(sessionId, path, {}, signal)
+    const imgRes: RemoteResult<WorkspaceFileBytes> = await wf.readBytes(sessionId, location, {}, signal)
     if (!imgRes.ok) return { text: '', version: stat.version, truncated: false, lines: 0, error: resultError(imgRes) }
     return {
       text: '', version: imgRes.value.version, truncated: false, lines: 0, error: null,
@@ -425,7 +502,7 @@ async function loadFileContent(
     }
   }
   if (stat.bytes !== undefined && stat.bytes > LARGE_FILE_BYTES) {
-    const readRes: RemoteResult<WorkspaceFileText> = await wf.read(sessionId, path, { offset: 1, limit: TRUNCATED_LINES }, signal)
+    const readRes: RemoteResult<WorkspaceFileText> = await wf.read(sessionId, location, { offset: 1, limit: TRUNCATED_LINES }, signal)
     if (!readRes.ok) return { text: '', version: stat.version, truncated: false, lines: 0, error: resultError(readRes) }
     const page = readRes.value
     // Do NOT append a marker into the text: it used to be written straight
@@ -437,7 +514,7 @@ async function loadFileContent(
       encoding: 'utf-8', encodingLossless: false,
     }
   }
-  const allRes: RemoteResult<WorkspaceFileBytes> = await wf.readBytes(sessionId, path, {}, signal)
+  const allRes: RemoteResult<WorkspaceFileBytes> = await wf.readBytes(sessionId, location, {}, signal)
   if (!allRes.ok) {
     // not-text or too-large: fall back to a line page if possible.
     if (allRes.error.code === 'workspace-file/not-text') {
@@ -462,7 +539,7 @@ export function IdeView(props: IdeViewInjected & {
   openView?: (view: string, focus: string) => void
   completeViewRequest?: () => void
 }) {
-  const { sessionId, cwd, workspaceFiles, workspaceFilesWrite, model } = props
+  const { sessionId, cwd, execHostId, workspaceFiles, workspaceFilesWrite, remote, model } = props
   /** Identity of the PROJECT (workspace root) this IDE view shows. Used as the
    *  key for per-project UI memory, so switching to another project starts from
    *  that project's own remembered state rather than inheriting this one. */
@@ -1215,7 +1292,7 @@ export function IdeView(props: IdeViewInjected & {
     const mySeq = ++openSeqRef.current
     const stillWanted = (): boolean => mySeq === openSeqRef.current && activePathRef.current === path
     const ctrl = new AbortController()
-    const result = await loadFileContent(workspaceFiles, sessionId, path, ctrl.signal)
+    const result = await loadFileContent(workspaceFiles, sessionId, path, ctrl.signal, execHostId)
     if (ctrl.signal.aborted) return
     if (!stillWanted()) return
     if (result.error) {
@@ -1346,7 +1423,7 @@ export function IdeView(props: IdeViewInjected & {
         const model = ideEditor.models.get(path)
         if (!model) continue
         const ctrl = new AbortController()
-        const result = await loadFileContent(workspaceFiles, sessionId, path, ctrl.signal)
+        const result = await loadFileContent(workspaceFiles, sessionId, path, ctrl.signal, execHostId)
         if (ctrl.signal.aborted || result.error || result.imageSrc !== undefined) continue
         // Refresh the saved baseline BEFORE setValue: the model-content listener
         // recomputes the dirty flag synchronously on setValue and must see the
@@ -1490,9 +1567,16 @@ export function IdeView(props: IdeViewInjected & {
       if (treeTimer !== undefined) return
       treeTimer = setTimeout(() => { treeTimer = undefined; explorerRef.current?.refresh() }, 1000)
     }
+    // DSH 0.4: workspaceFiles.changes takes an absolute WorkspaceLocation and
+    // returns a RemoteStreamHandle that must be consumed (or disposed). When
+    // the Remote service exposes the official `$stream` supervisor (0.4+) we
+    // wrap it the same way the built-in Files sidebar does so reconnect and
+    // cancellation are handled; older DSH builds return a plain async-iterable
+    // and are iterated directly through the same helper.
+    const frames = streamWorkspaceChanges(remote, workspaceFiles, sessionId, workspaceLocation(cwd ?? '', execHostId), ctrl.signal)
     ;(async () => {
       try {
-        for await (const frame of workspaceFiles.changes(sessionId, cwd ?? '', ctrl.signal)) {
+        for await (const frame of frames) {
           if (cancelled || frame.kind !== 'change') continue
           const absPath = frame.change.absolutePath
           // Every workspace write can flip the SCM badge and the change
@@ -1539,8 +1623,8 @@ export function IdeView(props: IdeViewInjected & {
         // The change stream is best-effort; ignore transport errors.
       }
     })()
-    return () => { cancelled = true; ctrl.abort(); if (bumpTimer !== undefined) clearTimeout(bumpTimer); if (treeTimer !== undefined) clearTimeout(treeTimer) }
-  }, [sessionId, workspaceFiles, cwd])
+    return () => { cancelled = true; ctrl.abort(); if (bumpTimer !== undefined) clearTimeout(bumpTimer); if (treeTimer !== undefined) clearTimeout(treeTimer); disposeWorkspaceChanges(frames) }
+  }, [sessionId, workspaceFiles, cwd, remote])
 
   // Keep a ref to tabs so the change-stream effect (created once per session) sees latest.
   const tabsRef = useRef(tabs)
@@ -1719,7 +1803,7 @@ export function IdeView(props: IdeViewInjected & {
       for (const tab of open) {
         if (ctrl.signal.aborted) return
         if (tab.dirty || reloading.has(tab.path)) continue
-        void workspaceFiles.stat(sessionId, tab.path, ctrl.signal).then((res) => {
+        void workspaceFiles.stat(sessionId, workspaceLocation(tab.path, execHostId), ctrl.signal).then((res) => {
           if (ctrl.signal.aborted) return
           const current = tabsRef.current.find((t) => t.path === tab.path)
           if (!current || current.dirty) return
@@ -1754,7 +1838,7 @@ export function IdeView(props: IdeViewInjected & {
       if (bumpTimer !== undefined) clearTimeout(bumpTimer)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [sessionId, workspaceFiles, cwd])
+  }, [sessionId, workspaceFiles, cwd, execHostId])
 
   // Register this mount with the sidebar bridge so sidebar clicks can route
   // here, and publish the active file so the sidebar tree can highlight it.
@@ -1785,7 +1869,7 @@ export function IdeView(props: IdeViewInjected & {
   const reopenFile = useCallback(async (path: string) => {
     if (!sessionId) return
     const ctrl = new AbortController()
-    const result = await loadFileContent(workspaceFiles, sessionId, path, ctrl.signal)
+    const result = await loadFileContent(workspaceFiles, sessionId, path, ctrl.signal, execHostId)
     if (ctrl.signal.aborted || result.error) return
     // Changed image: swap the data URI on the existing tab, no model involved.
     if (result.imageSrc) {
@@ -2143,7 +2227,9 @@ export function IdeView(props: IdeViewInjected & {
     setRunTasksLoading(true)
     try {
       const entries = await Promise.all(MANIFEST_FILES.map(async (name) => {
-        const res = await workspaceFiles.read(sessionId, name, { offset: 0, limit: 131072 }, ctrl.signal)
+        // DSH 0.4 requires an absolute path: manifest names are workspace-relative.
+        const manifest = cwd ? cwd.replace(/[\/]+$/, '') + '/' + name : name
+        const res = await workspaceFiles.read(sessionId, workspaceLocation(manifest, execHostId), { offset: 0, limit: 131072 }, ctrl.signal)
         return [name, res.ok ? res.value.text : undefined] as const
       }))
       const files: Record<string, string> = {}
@@ -2193,7 +2279,7 @@ export function IdeView(props: IdeViewInjected & {
     const candidates = candidatesFor(ref, path, cwd)
     for (const candidate of candidates.slice(0, 12)) {
       try {
-        const stat = await workspaceFiles.stat(sessionId, candidate.path)
+        const stat = await workspaceFiles.stat(sessionId, workspaceLocation(candidate.path, execHostId))
         if (stat.ok && stat.value.absolutePath) return { ...candidate, path: stat.value.absolutePath }
       } catch {
         // A transient stat failure must not abort the whole chain.
@@ -2322,7 +2408,7 @@ export function IdeView(props: IdeViewInjected & {
     // Read the working-tree text so the caret's line is known even though the
     // diff's models are transient.
     const ctrl = new AbortController()
-    const loaded = await loadFileContent(workspaceFiles, sessionId, filePath, ctrl.signal)
+    const loaded = await loadFileContent(workspaceFiles, sessionId, filePath, ctrl.signal, execHostId)
     const lineText = (loaded.text ?? '').split('\n')[line - 1] ?? ''
     const language = detectLanguage(filePath)
     // A path reference (import/include) wins, exactly like a normal tab.
@@ -2332,7 +2418,7 @@ export function IdeView(props: IdeViewInjected & {
       const candidates = candidatesFor(ref, filePath, cwd)
       for (const candidate of candidates.slice(0, 12)) {
         try {
-          const stat = await workspaceFiles.stat(sessionId, candidate.path)
+          const stat = await workspaceFiles.stat(sessionId, workspaceLocation(candidate.path, execHostId))
           if (stat.ok && stat.value.absolutePath) {
             setDiffPath(undefined)
             void openFile(stat.value.absolutePath, candidate.line, candidate.column)
@@ -2942,6 +3028,7 @@ export function IdeView(props: IdeViewInjected & {
                   sessionId={sessionId}
                   rootDir={(cwd ?? lastCwd) as string}
                   workspaceFiles={workspaceFiles}
+                  execHostId={execHostId}
                   activePath={activePath}
                   onOpenFile={(path) => {
                     // Opening a file from the tree clears any active diff.
@@ -3187,6 +3274,7 @@ export function IdeView(props: IdeViewInjected & {
               <MarkdownPreview
                 sessionId={sessionId}
                 workspaceFiles={workspaceFiles}
+                execHostId={execHostId}
                 basePath={activePath ?? ''}
                 content={previewContent}
                 nonce={previewNonce}
@@ -3231,6 +3319,7 @@ export function IdeView(props: IdeViewInjected & {
             <DiffEditor
               sessionId={sessionId}
               cwd={cwd}
+              execHostId={execHostId}
               ideTools={ideTools}
               workspaceFiles={workspaceFiles}
               workspaceFilesWrite={workspaceFilesWrite}

@@ -266,6 +266,8 @@ function makeWriteService(seam, { mode = "workspace-write", sessionCwd = REPO, l
 }
 
 // 13. A missing workspace root is refused with the same code the sibling file ops use.
+//    "Missing" means the scope carries no root AND the host cannot derive one from
+//    the Session (no header.cwd) or the sandbox policy.
 {
   const { svc } = makeWriteService(makeFsSeam())
   let threw = null
